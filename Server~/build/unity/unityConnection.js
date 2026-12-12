@@ -23,6 +23,7 @@ export const UnityCloseCode = {
  * Default configuration values
  */
 const DEFAULT_CONFIG = {
+    connectTimeout: 5000,
     minReconnectDelay: 1000,
     maxReconnectDelay: 30000,
     reconnectBackoffMultiplier: 2,
@@ -48,6 +49,7 @@ export class UnityConnection extends EventEmitter {
     // Reconnection state
     reconnectAttempt = 0;
     reconnectTimer = null;
+    connectionTimeoutTimer = null;
     isManualDisconnect = false;
     isPlayModeReconnect = false; // True when reconnecting due to Unity Play mode
     // Heartbeat state
@@ -165,7 +167,8 @@ export class UnityConnection extends EventEmitter {
             // Create new WebSocket
             this.ws = new WebSocket(wsUrl, options);
             // Connection timeout
-            const connectionTimeout = setTimeout(() => {
+            this.clearConnectionTimeout();
+            this.connectionTimeoutTimer = setTimeout(() => {
                 if (this.ws && this.ws.readyState === WebSocket.CONNECTING) {
                     this.logger.warn('Connection timeout');
                     this.closeWebSocket('Connection timeout');
@@ -173,9 +176,9 @@ export class UnityConnection extends EventEmitter {
                     this.handleConnectionFailure(error);
                     reject(error);
                 }
-            }, this.config.requestTimeout);
+            }, this.config.connectTimeout);
             this.ws.onopen = () => {
-                clearTimeout(connectionTimeout);
+                this.clearConnectionTimeout();
                 this.logger.info('WebSocket connected to Unity');
                 // Reset reconnection state on successful connection
                 this.reconnectAttempt = 0;
@@ -186,7 +189,7 @@ export class UnityConnection extends EventEmitter {
                 resolve();
             };
             this.ws.onerror = (err) => {
-                clearTimeout(connectionTimeout);
+                this.clearConnectionTimeout();
                 const errorMessage = err.message || 'Unknown error';
                 this.logger.error(`WebSocket error: ${errorMessage}`);
                 const error = new McpUnityError(ErrorType.CONNECTION, `Connection failed: ${errorMessage}`);
@@ -197,7 +200,7 @@ export class UnityConnection extends EventEmitter {
                 this.emit('message', event.data.toString());
             };
             this.ws.onclose = (event) => {
-                clearTimeout(connectionTimeout);
+                this.clearConnectionTimeout();
                 this.stopHeartbeat();
                 const reason = event.reason || `Code: ${event.code}`;
                 this.logger.debug(`WebSocket closed: ${reason}`);
@@ -376,6 +379,7 @@ export class UnityConnection extends EventEmitter {
         if (!this.ws)
             return;
         this.logger.debug(`Closing WebSocket: ${reason || 'No reason'}`);
+        this.clearConnectionTimeout();
         // Capture reference and null the field first to prevent any
         // event handler from seeing a stale socket during teardown
         const socket = this.ws;
@@ -393,6 +397,12 @@ export class UnityConnection extends EventEmitter {
         }
         catch (err) {
             this.logger.error(`Error closing WebSocket: ${err instanceof Error ? err.message : String(err)}`);
+        }
+    }
+    clearConnectionTimeout() {
+        if (this.connectionTimeoutTimer) {
+            clearTimeout(this.connectionTimeoutTimer);
+            this.connectionTimeoutTimer = null;
         }
     }
     /**

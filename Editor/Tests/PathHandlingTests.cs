@@ -39,6 +39,51 @@ namespace McpUnity.Tests
                 Directory.Delete(_tempDirWithSpaces, true);
         }
 
+        [TestCase(true)]
+        [TestCase(false)]
+        public void Wrapper_UsesProjectRootAndUnitySelection_WhenLaunchedFromElsewhere(bool hasResolution)
+        {
+            string root = _tempDirWithSpaces;
+            string library = Path.Combine(root, "Library");
+            string cache = Path.Combine(library, "PackageCache");
+            const string package = "com.gamelovers.mcp-unity";
+            string selected = Path.Combine(cache, package + "@zzz");
+            string build = Path.Combine(selected, "Server~", "build");
+            Directory.CreateDirectory(build);
+            File.WriteAllText(Path.Combine(build, "index.js"),
+                "require('fs').writeFileSync('selected.txt', 'ok');");
+            if (hasResolution)
+            {
+                string stale = Path.Combine(cache, package + "@aaa", "Server~", "build");
+                Directory.CreateDirectory(stale);
+                File.WriteAllText(Path.Combine(stale, "index.js"), "throw Error('stale package');");
+                string manager = Directory.CreateDirectory(Path.Combine(library, "PackageManager")).FullName;
+                var resolution = new { outputs = new { active = new { name = package, resolvedPath = selected } } };
+                File.WriteAllText(Path.Combine(manager, "projectResolution.json"),
+                    Newtonsoft.Json.JsonConvert.SerializeObject(resolution));
+            }
+
+            string wrapper = Path.Combine(root, "mcp-unity-server.mjs");
+            File.WriteAllText(wrapper, McpUtils.GenerateWrapperScript());
+            Directory.CreateDirectory(_tempDir);
+            var start = new System.Diagnostics.ProcessStartInfo("node", $"\"{wrapper}\"")
+            {
+                WorkingDirectory = _tempDir,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            using (var process = System.Diagnostics.Process.Start(start))
+            {
+                if (!process.WaitForExit(10000))
+                {
+                    process.Kill();
+                    Assert.Fail("MCP wrapper timed out.");
+                }
+                Assert.AreEqual(0, process.ExitCode);
+            }
+            Assert.AreEqual("ok", File.ReadAllText(Path.Combine(root, "selected.txt")));
+        }
+
         [Test]
         public void ValidateServerPath_WithValidPath_ReturnsTrue()
         {

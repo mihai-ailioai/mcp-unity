@@ -5,7 +5,7 @@ import path from 'path';
 import { UnityConnection, ConnectionState } from './unityConnection.js';
 import { CommandQueue } from './commandQueue.js';
 // Top-level constant for the Unity settings JSON path
-const MCP_UNITY_SETTINGS_PATH = path.resolve(process.cwd(), '../ProjectSettings/McpUnitySettings.json');
+const MCP_UNITY_SETTINGS_PATH = path.resolve(process.cwd(), './ProjectSettings/McpUnitySettings.json');
 // Re-export connection types for consumers
 export { ConnectionState } from './unityConnection.js';
 export class McpUnity {
@@ -316,10 +316,6 @@ export class McpUnity {
                     this.logger.error(`Request ${requestId} timed out after ${timeoutMs}ms`);
                     this.pendingRequests.delete(requestId);
                     reject(new McpUnityError(ErrorType.TIMEOUT, 'Request timed out'));
-                    // Force reconnection on timeout (connection may be stale)
-                    if (this.connection) {
-                        this.connection.forceReconnect();
-                    }
                 }
             }, timeoutMs);
             // Store pending request

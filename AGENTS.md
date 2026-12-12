@@ -56,7 +56,7 @@ The Unity settings file is the shared contract:
   - **EnableInfoLogs**: Unity console logging verbosity.
   - **NpmExecutablePath**: optional npm path for Unity-driven install/build.
 
-Node reads config from `../ProjectSettings/McpUnitySettings.json` relative to **its current working directory**. If not found, Node falls back to:
+The generated `mcp-unity-server.mjs` sets the working directory to the Unity project root and prefers the package selected in `Library/PackageManager/projectResolution.json`. Node reads `ProjectSettings/McpUnitySettings.json` from that root. When launching Node directly, use the Unity project root as the working directory. If no settings are found, Node falls back to:
 - **host**: `localhost`
 - **port**: `8090`
 - **timeout**: `10s`
@@ -132,7 +132,7 @@ Node reads config from `../ProjectSettings/McpUnitySettings.json` relative to **
 ### Release/version bump checklist
 - Update versions consistently:
   - Unity package `package.json` (`version`)
-  - Node server `Server~/package.json` (`version`)
+  - Node server `Server~/package.json`, `Server~/package-lock.json` (root versions), and `Server~/src/index.ts` (MCP server version)
   - MCP registry `server.json` (`version` + npm identifier/version)
 - Rebuild Node output: `cd Server~ && npm run build`
 

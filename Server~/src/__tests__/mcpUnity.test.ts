@@ -4,6 +4,9 @@ import { McpUnityError, ErrorType } from '../utils/errors.js';
 import { McpUnity, ConnectionState } from '../unity/mcpUnity.js';
 import { registerTransformTools } from '../tools/transformTools.js';
 import path from 'path';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { z } from 'zod';
 import { zodToJsonSchema } from 'zod-to-json-schema';
 
@@ -23,6 +26,30 @@ describe('McpUnityError integration', () => {
 });
 
 describe('Path handling in configuration', () => {
+  it('loads settings from the Unity project, not its parent, in the shipped build', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'MCP Unity '));
+    const project = path.join(root, 'Project');
+    try {
+      for (const [dir, port] of [[root, 8100], [project, 8200]] as const) {
+        mkdirSync(path.join(dir, 'ProjectSettings'), { recursive: true });
+        writeFileSync(path.join(dir, 'ProjectSettings', 'McpUnitySettings.json'), JSON.stringify({ Port: port }));
+      }
+      const moduleUrl = new URL('../../build/unity/mcpUnity.js', import.meta.url);
+      const script = `
+        import { McpUnity } from ${JSON.stringify(moduleUrl.href)};
+        const unity = new McpUnity({ info() {}, debug() {} });
+        await unity.parseAndSetConfig();
+        console.log(unity.port);
+      `;
+      const result = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+        cwd: project, encoding: 'utf8', timeout: 5000
+      });
+      expect(result.trim()).toBe('8200');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('should handle paths with spaces in config file path', () => {
     // The config path uses path.resolve which handles spaces correctly
     const pathWithSpaces = '/Users/John Doe/My Project/ProjectSettings/McpUnitySettings.json';

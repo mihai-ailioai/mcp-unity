@@ -34,6 +34,7 @@ export interface UnityConnectionConfig {
     host: string;
     port: number;
     requestTimeout: number;
+    connectTimeout?: number;
     clientName?: string;
     minReconnectDelay?: number;
     maxReconnectDelay?: number;
@@ -59,6 +60,7 @@ export declare class UnityConnection extends EventEmitter {
     private state;
     private reconnectAttempt;
     private reconnectTimer;
+    private connectionTimeoutTimer;
     private isManualDisconnect;
     private isPlayModeReconnect;
     private heartbeatTimer;
@@ -150,6 +152,7 @@ export declare class UnityConnection extends EventEmitter {
      * See: https://github.com/CoderGamester/mcp-unity/issues/110
      */
     private closeWebSocket;
+    private clearConnectionTimeout;
     /**
      * Set connection state and emit event
      */
