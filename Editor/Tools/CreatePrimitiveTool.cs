@@ -54,7 +54,7 @@ namespace McpUnity.Tools
                 GameObject parent = null;
                 if (parentId.HasValue)
                 {
-                    parent = EditorUtility.InstanceIDToObject(parentId.Value) as GameObject;
+                    parent = UnityObjectId.ObjectFromId(parentId.Value) as GameObject;
                 }
                 else
                 {
@@ -104,10 +104,10 @@ namespace McpUnity.Tools
             {
                 ["success"] = true,
                 ["type"] = "text",
-                ["message"] = $"Created {primitiveType} '{primitive.name}' (instanceId: {primitive.GetInstanceID()})",
+                ["message"] = $"Created {primitiveType} '{primitive.name}' (instanceId: {UnityObjectId.GetObjectId(primitive)})",
                 ["data"] = new JObject
                 {
-                    ["instanceId"] = primitive.GetInstanceID(),
+                    ["instanceId"] = UnityObjectId.GetObjectId(primitive),
                     ["name"] = primitive.name,
                     ["primitiveType"] = primitiveType.ToString()
                 }

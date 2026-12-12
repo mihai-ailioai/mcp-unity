@@ -225,7 +225,7 @@ namespace McpUnity.Tools
             return new JObject
             {
                 ["name"] = gameObject.name,
-                ["instanceId"] = gameObject.GetInstanceID(),
+                ["instanceId"] = UnityObjectId.GetObjectId(gameObject),
                 ["path"] = GameObjectToolUtils.GetGameObjectPath(gameObject),
                 ["activeSelf"] = gameObject.activeSelf,
                 ["components"] = componentNames

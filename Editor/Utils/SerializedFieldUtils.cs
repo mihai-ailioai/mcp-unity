@@ -361,7 +361,7 @@ namespace McpUnity.Tools
                 var sceneRef = new JObject
                 {
                     ["$ref"] = "scene",
-                    ["instanceId"] = unityObj.GetInstanceID()
+                    ["instanceId"] = UnityObjectId.GetObjectId(unityObj)
                 };
 
                 if (unityObj is Component comp)
@@ -713,7 +713,7 @@ namespace McpUnity.Tools
 
             if (instanceId.HasValue)
             {
-                var obj = EditorUtility.InstanceIDToObject(instanceId.Value);
+                var obj = UnityObjectId.ObjectFromId(instanceId.Value);
                 referencedObject = obj as GameObject;
                 if (referencedObject == null && obj is Component comp)
                 {

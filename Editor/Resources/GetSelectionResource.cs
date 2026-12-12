@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using McpUnity.Utils;
 using UnityEngine;
 using UnityEditor;
 using McpUnity.Tools;
@@ -29,7 +30,7 @@ namespace McpUnity.Resources
                 activeGameObject = new JObject
                 {
                     ["name"] = activeGo.name,
-                    ["instanceId"] = activeGo.GetInstanceID(),
+                    ["instanceId"] = UnityObjectId.GetObjectId(activeGo),
                     ["path"] = GameObjectToolUtils.GetGameObjectPath(activeGo)
                 };
             }
@@ -41,7 +42,7 @@ namespace McpUnity.Resources
                 selectedGameObjects.Add(new JObject
                 {
                     ["name"] = go.name,
-                    ["instanceId"] = go.GetInstanceID(),
+                    ["instanceId"] = UnityObjectId.GetObjectId(go),
                     ["path"] = GameObjectToolUtils.GetGameObjectPath(go)
                 });
             }

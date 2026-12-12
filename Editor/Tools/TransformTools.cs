@@ -76,7 +76,7 @@ namespace McpUnity.Tools
                 ["success"] = true,
                 ["type"] = "text",
                 ["message"] = $"GameObject '{gameObject.name}' moved successfully.",
-                ["instanceId"] = gameObject.GetInstanceID(),
+                ["instanceId"] = UnityObjectId.GetObjectId(gameObject),
                 ["name"] = gameObject.name,
                 ["path"] = TransformToolUtils.GetGameObjectPath(gameObject),
                 ["position"] = new JObject
@@ -168,7 +168,7 @@ namespace McpUnity.Tools
                 ["success"] = true,
                 ["type"] = "text",
                 ["message"] = $"GameObject '{gameObject.name}' rotated successfully.",
-                ["instanceId"] = gameObject.GetInstanceID(),
+                ["instanceId"] = UnityObjectId.GetObjectId(gameObject),
                 ["name"] = gameObject.name,
                 ["path"] = TransformToolUtils.GetGameObjectPath(gameObject),
                 ["rotation"] = new JObject
@@ -255,7 +255,7 @@ namespace McpUnity.Tools
                 ["success"] = true,
                 ["type"] = "text",
                 ["message"] = $"GameObject '{gameObject.name}' scaled successfully.",
-                ["instanceId"] = gameObject.GetInstanceID(),
+                ["instanceId"] = UnityObjectId.GetObjectId(gameObject),
                 ["name"] = gameObject.name,
                 ["path"] = TransformToolUtils.GetGameObjectPath(gameObject),
                 ["scale"] = new JObject
@@ -360,7 +360,7 @@ namespace McpUnity.Tools
                 ["success"] = true,
                 ["type"] = "text",
                 ["message"] = $"GameObject '{gameObject.name}' transform updated successfully.",
-                ["instanceId"] = gameObject.GetInstanceID(),
+                ["instanceId"] = UnityObjectId.GetObjectId(gameObject),
                 ["name"] = gameObject.name,
                 ["path"] = TransformToolUtils.GetGameObjectPath(gameObject),
                 ["transform"] = new JObject
@@ -433,7 +433,7 @@ namespace McpUnity.Tools
 
             if (instanceId.HasValue)
             {
-                gameObject = EditorUtility.InstanceIDToObject(instanceId.Value) as GameObject;
+                gameObject = UnityObjectId.ObjectFromId(instanceId.Value) as GameObject;
                 identifierInfo = $"instance ID {instanceId.Value}";
             }
             else if (!string.IsNullOrEmpty(objectPath))

@@ -95,7 +95,7 @@ namespace McpUnity.Tools
                 ["type"] = "text",
                 ["message"] = message,
                 ["gameObject"] = GameObjectToolUtils.GetGameObjectPath(gameObject),
-                ["instanceId"] = gameObject.GetInstanceID(),
+                ["instanceId"] = UnityObjectId.GetObjectId(gameObject),
                 ["controllerPath"] = controllerPath != null ? new JValue(controllerPath) : JValue.CreateNull(),
                 ["controllerGuid"] = controllerGuid != null ? new JValue(controllerGuid) : JValue.CreateNull(),
                 ["parameters"] = parameterArray,
@@ -107,7 +107,7 @@ namespace McpUnity.Tools
         {
             if (instanceId.HasValue)
             {
-                return EditorUtility.InstanceIDToObject(instanceId.Value) as GameObject;
+                return UnityObjectId.ObjectFromId(instanceId.Value) as GameObject;
             }
 
             if (string.IsNullOrEmpty(objectPath))

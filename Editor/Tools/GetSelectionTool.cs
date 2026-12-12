@@ -1,4 +1,5 @@
 using McpUnity.Unity;
+using McpUnity.Utils;
 using UnityEngine;
 using UnityEditor;
 using Newtonsoft.Json.Linq;
@@ -26,7 +27,7 @@ namespace McpUnity.Tools
                 activeGameObject = new JObject
                 {
                     ["name"] = activeGo.name,
-                    ["instanceId"] = activeGo.GetInstanceID(),
+                    ["instanceId"] = UnityObjectId.GetObjectId(activeGo),
                     ["path"] = GameObjectToolUtils.GetGameObjectPath(activeGo)
                 };
             }
@@ -37,7 +38,7 @@ namespace McpUnity.Tools
                 selectedGameObjects.Add(new JObject
                 {
                     ["name"] = go.name,
-                    ["instanceId"] = go.GetInstanceID(),
+                    ["instanceId"] = UnityObjectId.GetObjectId(go),
                     ["path"] = GameObjectToolUtils.GetGameObjectPath(go)
                 });
             }

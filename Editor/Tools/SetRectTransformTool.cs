@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using McpUnity.Unity;
 using Newtonsoft.Json.Linq;
 using UnityEditor;
+using McpUnity.Utils;
 using UnityEngine;
 
 namespace McpUnity.Tools
@@ -169,7 +170,7 @@ namespace McpUnity.Tools
                 ["message"] = $"RectTransform updated successfully for GameObject '{gameObject.name}'.",
                 ["data"] = new JObject
                 {
-                    ["instanceId"] = gameObject.GetInstanceID(),
+                    ["instanceId"] = UnityObjectId.GetObjectId(gameObject),
                     ["name"] = gameObject.name,
                     ["path"] = TransformToolUtils.GetGameObjectPath(gameObject),
                     ["anchorMin"] = Vector2ToJObject(rectTransform.anchorMin),

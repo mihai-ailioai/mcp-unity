@@ -52,8 +52,8 @@ namespace McpUnity.Tools
             // Try to parse as an instance ID first
             if (int.TryParse(idOrName, out int instanceId))
             {
-                // Unity Instance IDs are typically negative, but we'll accept any integer
-                UnityEngine.Object unityObject = EditorUtility.InstanceIDToObject(instanceId);
+                // Numeric MCP handles are resolved through the version-compatible ID map.
+                UnityEngine.Object unityObject = UnityObjectId.ObjectFromId(instanceId);
                 gameObject = unityObject as GameObject;
             }
             else
@@ -86,7 +86,7 @@ namespace McpUnity.Tools
                     ? $"Retrieved summary for GameObject '{gameObject.name}'"
                     : $"Retrieved GameObject data for '{gameObject.name}'",
                 ["gameObject"] = gameObjectData,
-                ["instanceId"] = gameObject.GetInstanceID()
+                ["instanceId"] = UnityObjectId.GetObjectId(gameObject)
             };
         }
     }

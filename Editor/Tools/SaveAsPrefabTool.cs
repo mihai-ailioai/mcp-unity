@@ -38,7 +38,7 @@ namespace McpUnity.Tools
             GameObject gameObject = null;
             if (instanceId.HasValue)
             {
-                gameObject = EditorUtility.InstanceIDToObject(instanceId.Value) as GameObject;
+                gameObject = UnityObjectId.ObjectFromId(instanceId.Value) as GameObject;
             }
             else if (!string.IsNullOrEmpty(objectPath))
             {
@@ -148,7 +148,7 @@ namespace McpUnity.Tools
                 JObject data = new JObject
                 {
                     ["prefabPath"] = targetPrefabPath,
-                    ["instanceId"] = gameObject.GetInstanceID(),
+                    ["instanceId"] = UnityObjectId.GetObjectId(gameObject),
                     ["name"] = gameObject.name,
                     ["isVariant"] = actuallyIsVariant
                 };

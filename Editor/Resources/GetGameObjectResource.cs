@@ -54,8 +54,8 @@ namespace McpUnity.Resources
             // Try to parse as an instance ID first
             if (int.TryParse(idOrName, out int instanceId))
             {
-                // Unity Instance IDs are typically negative, but we'll accept any integer
-                UnityEngine.Object unityObject = EditorUtility.InstanceIDToObject(instanceId);
+                // Numeric MCP handles are resolved through the version-compatible ID map.
+                UnityEngine.Object unityObject = UnityObjectId.ObjectFromId(instanceId);
                 gameObject = unityObject as GameObject;
             }
             else
@@ -87,7 +87,7 @@ namespace McpUnity.Resources
                     ? $"Retrieved summary for GameObject '{gameObject.name}'"
                     : $"Retrieved GameObject data for '{gameObject.name}'",
                 ["gameObject"] = gameObjectData,
-                ["instanceId"] = gameObject.GetInstanceID()
+                ["instanceId"] = UnityObjectId.GetObjectId(gameObject)
             };
         }
 
@@ -402,7 +402,7 @@ namespace McpUnity.Resources
             JObject result = new JObject
             {
                 ["name"] = gameObject.name,
-                ["instanceId"] = gameObject.GetInstanceID(),
+                ["instanceId"] = UnityObjectId.GetObjectId(gameObject),
                 ["components"] = new JArray(componentTypes.ToArray()),
             };
 
@@ -449,7 +449,7 @@ namespace McpUnity.Resources
                 ["tag"] = gameObject.tag,
                 ["layer"] = gameObject.layer,
                 ["layerName"] = LayerMask.LayerToName(gameObject.layer),
-                ["instanceId"] = gameObject.GetInstanceID(),
+                ["instanceId"] = UnityObjectId.GetObjectId(gameObject),
                 ["components"] = GetComponentsInfo(gameObject, includeDetailedComponents),
                 ["children"] = childrenArray
             };

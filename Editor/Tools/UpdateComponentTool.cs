@@ -53,7 +53,7 @@ namespace McpUnity.Tools
             
             if (instanceId.HasValue)
             {
-                gameObject = EditorUtility.InstanceIDToObject(instanceId.Value) as GameObject;
+                gameObject = UnityObjectId.ObjectFromId(instanceId.Value) as GameObject;
                 identifier = $"ID {instanceId.Value}";
             }
             else
