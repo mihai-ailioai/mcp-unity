@@ -1,7 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Text;
+using System.Diagnostics;
 using System.Threading.Tasks;
 using UnityEngine;
 using Newtonsoft.Json;
@@ -23,13 +23,18 @@ namespace McpUnity.Unity
     public class McpUnitySocketHandler : WebSocketBehavior
     {
         private readonly McpUnityServer _server;
+        private readonly int _connectionGeneration;
+        private readonly TaskCompletionSource<bool> _closed = new TaskCompletionSource<bool>();
         
         /// <summary>
-        /// Default constructor required by WebSocketSharp
+        /// A handler belongs to one listener generation, not to the singleton's next listener.
         /// </summary>
-        public McpUnitySocketHandler(McpUnityServer server)
+        public McpUnitySocketHandler(McpUnityServer server, int connectionGeneration)
         {
             _server = server;
+            _connectionGeneration = connectionGeneration;
+            // Native bridge clients omit Origin. Any browser Origin (including empty) is denied.
+            OriginValidator = origin => origin == null;
         }
         
         /// <summary>
@@ -51,30 +56,39 @@ namespace McpUnity.Unity
         }
         
         /// <summary>
-        /// Handle incoming messages from WebSocket clients
+        /// WebSocketSharp calls this on a worker; queue all Editor work for update.
         /// </summary>
-        protected override async void OnMessage(MessageEventArgs e)
+        protected override void OnMessage(MessageEventArgs e)
         {
+            string data = e.Data;
+            var elapsed = Stopwatch.StartNew();
+            McpMainThreadDispatcher.Enqueue(() => HandleMessageAsync(data, elapsed));
+        }
+
+        private bool IsCurrent => !_closed.Task.IsCompleted && _server.ShouldTrackClient(_connectionGeneration);
+
+        private async void HandleMessageAsync(string data, Stopwatch elapsed)
+        {
+            if (!IsCurrent) return;
+            JToken requestId = null;
+            string method = null;
             try
             {
-                McpLogger.LogInfo($"WebSocket message received: {e.Data}");
                 JObject requestJson;
                 try
                 {
-                    requestJson = JObject.Parse(e.Data);
+                    requestJson = JObject.Parse(data);
                 }
-                catch (JsonReaderException jre)
+                catch (JsonReaderException)
                 {
-                    McpLogger.LogError($"Invalid JSON received: {jre.Message}. Data: {e.Data}");
-                    // Attempt to send a parse error response. No requestId is available yet.
-                    Send(CreateResponse(null, CreateErrorResponse($"Invalid JSON format: {jre.Message}", "invalid_json")).ToString(Formatting.None));
+                    SendResponse(null, null, CreateErrorResponse("Invalid JSON format", "invalid_json"), elapsed);
                     return;
                 }
 
-                var method = requestJson["method"]?.ToString();
+                method = requestJson["method"]?.Type == JTokenType.String ? (string)requestJson["method"] : null;
                 var parameters = requestJson["params"] as JObject ?? new JObject();
-                var requestId = requestJson["id"]?.ToString();
-                // We need to dispatch to Unity's main thread and wait for completion
+                requestId = requestJson["id"]?.DeepClone();
+                McpLogger.LogInfo($"MCP request id={DiagnosticId(requestId)} method={DiagnosticLabel(method)} received queue_ms={elapsed.ElapsedMilliseconds}.");
                 var tcs = new TaskCompletionSource<JObject>();
                 
                 if (string.IsNullOrEmpty(method))
@@ -94,21 +108,65 @@ namespace McpUnity.Unity
                     tcs.SetResult(CreateErrorResponse($"Unknown method: {method}", "unknown_method"));
                 }
                 
+                // Closing one client releases its waiter without affecting other clients.
+                Task completed = await Task.WhenAny(tcs.Task, _closed.Task);
+                if (completed != tcs.Task)
+                {
+                    McpMainThreadDispatcher.Enqueue(() => LogOutcome(requestId, method, "disconnected", elapsed));
+                    return;
+                }
                 JObject responseJson = await tcs.Task;
-                JObject jsonRpcResponse = CreateResponse(requestId, responseJson);
-                string responseStr = jsonRpcResponse.ToString(Formatting.None);
-                
-                McpLogger.LogInfo($"WebSocket message response for request ID '{requestId}': {responseStr}");
-                
-                // Send the response back to the client
-                Send(responseStr);
+                // Async tools can complete on workers. Even response logging/sending stays queued.
+                McpMainThreadDispatcher.Enqueue(() => SendResponse(requestId, method, responseJson, elapsed));
             }
             catch (Exception ex)
             {
-                McpLogger.LogError($"Error processing message: {ex.Message}");
-                
-                Send(CreateErrorResponse($"Internal server error: {ex.Message}", "internal_error").ToString(Formatting.None));
+                McpMainThreadDispatcher.Enqueue(() =>
+                {
+                    McpLogger.LogError($"MCP request processing failed ({ex.GetType().Name}).");
+                    SendResponse(requestId, method, CreateErrorResponse("Internal server error", "internal_error"), elapsed);
+                });
             }
+        }
+
+        private void SendResponse(JToken requestId, string method, JObject result, Stopwatch elapsed)
+        {
+            if (!IsCurrent)
+            {
+                LogOutcome(requestId, method, "stale_connection", elapsed);
+                return;
+            }
+            try
+            {
+                result = result ?? CreateErrorResponse("Empty response", "internal_error");
+                Send(CreateResponse(requestId, result).ToString(Formatting.None));
+                LogOutcome(requestId, method, result["error"] == null ? "success" : "error", elapsed);
+            }
+            catch (Exception ex)
+            {
+                LogOutcome(requestId, method, "send_failed_" + ex.GetType().Name, elapsed);
+            }
+        }
+
+        private static void LogOutcome(JToken id, string method, string outcome, Stopwatch elapsed)
+        {
+            McpLogger.LogInfo($"MCP request id={DiagnosticId(id)} method={DiagnosticLabel(method)} outcome={outcome} elapsed_ms={elapsed.ElapsedMilliseconds}.");
+        }
+
+        private static string DiagnosticId(JToken id)
+        {
+            if (id == null) return "-";
+            return id.Type == JTokenType.String && Guid.TryParseExact((string)id, "D", out var guid)
+                ? guid.ToString("D") : "[custom id]";
+        }
+
+        private static string DiagnosticLabel(string value)
+        {
+            if (string.IsNullOrEmpty(value)) return "-";
+            if (value.Length >= McpUnityAuthentication.TokenLength ||
+                value.Any(c => !char.IsLetterOrDigit(c) && c != '_' && c != '-' && c != '.'))
+                return "[invalid method]";
+            return value;
         }
         
         /// <summary>
@@ -122,6 +180,11 @@ namespace McpUnity.Unity
         /// </summary>
         protected override void OnOpen()
         {
+            if (!_server.ShouldTrackClient(_connectionGeneration))
+            {
+                Context.WebSocket.Close(CloseStatusCode.Away, "Server restarting");
+                return;
+            }
             // Clean up inactive (dead) sessions to prevent file descriptor accumulation.
             // Only removes sessions that are no longer connected — active clients are preserved.
             // Note: Do NOT use ActiveIDs here — it pings every client and blocks.
@@ -138,10 +201,11 @@ namespace McpUnity.Unity
                     }
                     catch (Exception ex)
                     {
-                        McpLogger.LogWarning($"Error closing stale session {oldId}: {ex.Message}");
+                        string errorType = ex.GetType().Name;
+                        McpMainThreadDispatcher.Enqueue(() => McpLogger.LogWarning($"Error closing stale session ({errorType})."));
                     }
                 }
-                McpLogger.LogInfo($"Cleaned up {inactiveIds.Count} inactive session(s)");
+                McpMainThreadDispatcher.Enqueue(() => McpLogger.LogInfo($"Cleaned up {inactiveIds.Count} inactive session(s)"));
             }
 
             // Extract client name from the X-Client-Name header (if available)
@@ -153,9 +217,14 @@ namespace McpUnity.Unity
             }
 
             // Add the client to the server's tracking dictionary
+            if (!_server.ShouldTrackClient(_connectionGeneration))
+            {
+                Context.WebSocket.Close(CloseStatusCode.Away, "Server restarting");
+                return;
+            }
             _server.Clients[ID] = clientName;
 
-            McpLogger.LogInfo($"WebSocket client connected (ID: {ID}, Name: {(string.IsNullOrEmpty(clientName) ? "Unknown" : clientName)}, Total clients: {_server.Clients.Count})");
+            McpMainThreadDispatcher.Enqueue(() => McpLogger.LogInfo($"WebSocket client connected (ID: {ID}, Total clients: {_server.Clients.Count})"));
         }
         
         /// <summary>
@@ -163,12 +232,12 @@ namespace McpUnity.Unity
         /// </summary>
         protected override void OnClose(CloseEventArgs e)
         {
-            _server.Clients.TryGetValue(ID, out string clientName);
+            _closed.TrySetResult(true);
 
             // Remove the client from the server
             _server.Clients.TryRemove(ID, out _);
             
-            McpLogger.LogInfo($"WebSocket client '{clientName}' disconnected: {e.Reason} (Remaining clients: {_server.Clients.Count})");
+            McpMainThreadDispatcher.Enqueue(() => McpLogger.LogInfo($"WebSocket client disconnected (ID: {ID}, Remaining clients: {_server.Clients.Count})"));
         }
         
         /// <summary>
@@ -176,7 +245,7 @@ namespace McpUnity.Unity
         /// </summary>
         protected override void OnError(ErrorEventArgs e)
         {
-            McpLogger.LogError($"WebSocket error: {e.Message}");
+            McpMainThreadDispatcher.Enqueue(() => McpLogger.LogError("MCP WebSocket transport error."));
         }
         
         /// <summary>
@@ -184,6 +253,11 @@ namespace McpUnity.Unity
         /// </summary>
         private IEnumerator ExecuteTool(McpToolBase tool, JObject parameters, TaskCompletionSource<JObject> tcs)
         {
+            if (!IsCurrent)
+            {
+                tcs.TrySetCanceled();
+                yield break;
+            }
             try
             {
                 if (tool.IsAsync)
@@ -193,13 +267,13 @@ namespace McpUnity.Unity
                 else
                 {
                     var result = tool.Execute(parameters);
-                    tcs.SetResult(result);
+                    tcs.TrySetResult(result);
                 }
             }
             catch (Exception ex)
             {
-                McpLogger.LogError($"Error executing tool {tool.Name}: {ex.Message}\n{ex.StackTrace}");
-                tcs.SetResult(CreateErrorResponse(
+                McpLogger.LogError($"MCP tool {DiagnosticLabel(tool.Name)} failed ({ex.GetType().Name}).");
+                tcs.TrySetResult(CreateErrorResponse(
                     $"Failed to execute tool {tool.Name}: {ex.Message}",
                     "tool_execution_error"
                 ));
@@ -213,6 +287,11 @@ namespace McpUnity.Unity
         /// </summary>
         private IEnumerator FetchResourceCoroutine(McpResourceBase resource, JObject parameters, TaskCompletionSource<JObject> tcs)
         {
+            if (!IsCurrent)
+            {
+                tcs.TrySetCanceled();
+                yield break;
+            }
             try
             {
                 if (resource.IsAsync)
@@ -222,13 +301,13 @@ namespace McpUnity.Unity
                 else
                 {
                     var result = resource.Fetch(parameters);
-                    tcs.SetResult(result);
+                    tcs.TrySetResult(result);
                 }
             }
             catch (Exception ex)
             {
-                McpLogger.LogError($"Error fetching resource {resource.Name}: {ex.Message}\n{ex.StackTrace}");
-                tcs.SetResult(CreateErrorResponse(
+                McpLogger.LogError($"MCP resource {DiagnosticLabel(resource.Name)} failed ({ex.GetType().Name}).");
+                tcs.TrySetResult(CreateErrorResponse(
                     $"Failed to fetch resource {resource.Name}: {ex.Message}",
                     "resource_fetch_error"
                 ));
@@ -242,7 +321,7 @@ namespace McpUnity.Unity
         /// <param name="requestId">Request ID</param>
         /// <param name="result">Result object</param>
         /// <returns>JSON-RPC 2.0 response</returns>
-        private JObject CreateResponse(string requestId, JObject result)
+        private JObject CreateResponse(JToken requestId, JObject result)
         {
             // Format as JSON-RPC 2.0 response
             JObject jsonRpcResponse = new JObject

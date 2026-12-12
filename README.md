@@ -225,12 +225,16 @@ Installing this MCP Unity Server is a multi-step process:
 1. Open the Unity Package Manager (Window > Package Manager)
 2. Click the "+" button in the top-left corner
 3. Select "Add package from git URL..."
-4. Enter: `https://github.com/CoderGamester/mcp-unity.git`
+4. Enter: `https://github.com/mihai-ailioai/mcp-unity.git#v2.1.0`
 5. Click "Add"
 
 ![package manager](https://github.com/user-attachments/assets/a72bfca4-ae52-48e7-a876-e99c701b0497)
 
 ### Step 3: Configure AI LLM Client
+
+**Upgrading to 2.1.0:** Restart the MCP client connection after Unity resolves the package. The editor now requires authentication even on localhost. Use the Node bridge shipped with the same package; older bridges cannot connect.
+
+Unity generates `Library/McpUnity/bridge-token` in each project. The project-root launcher reads it automatically. Never commit the token, paste it into a client configuration, or share it in diagnostics. A missing or malformed credential does not enable anonymous access.
 
 <details open>
 <summary><span style="font-size: 1.1em; font-weight: bold;">Option 1: Configure using Unity Editor</span></summary>
@@ -252,7 +256,7 @@ Installing this MCP Unity Server is a multi-step process:
 
 Open the MCP configuration file of your AI client and add the MCP Unity server configuration:
 
-> Replace `ABSOLUTE/PATH/TO` with the absolute path to your MCP Unity installation or just copy the text from the Unity Editor MCP Server window (Tools > MCP Unity > Server Window).
+> If launching `build/index.js` directly, set the working directory to your Unity project root. Alternatively, point Node to the project's generated `mcp-unity-server.mjs` launcher, which sets the working directory for you. Replace `ABSOLUTE/PATH/TO` with your local installation path.
 
 **For JSON-based clients** (Cursor, Windsurf, Claude Code, GitHub Copilot, etc.):
 
@@ -325,8 +329,8 @@ By default, the WebSocket server binds to 'localhost'. To allow MCP bridge conne
 2. Navigate to Tools > MCP Unity > Server Window
 3. Enable the "Allow Remote Connections" checkbox
 4. Unity will bind the WebSocket server to '0.0.0.0' (all interfaces)
-5. Restart the Node.js server to apply the new host configuration
-6. Set the environment variable UNITY_HOST to your Unity machine's IP address when running the MCP bridge remotely: `UNITY_HOST=192.168.1.100 node server.js`
+5. On the Node host set `UNITY_HOST` to the editor host and `MCP_UNITY_AUTH_TOKEN_PATH` to a protected file containing that project's token. A non-loopback host requires an explicit credential. `MCP_UNITY_AUTH_TOKEN` from a secret manager takes precedence over the file. Do not put credentials in command-line arguments.
+6. Restart the MCP client connection. Use a protected network or encrypted tunnel: `ws://` does not encrypt credentials or traffic. Leave remote connections disabled for local use.
 
 ## <a name="debug-server"></a>Debugging the Server
 
@@ -510,7 +514,7 @@ Error:
 Connection failed: Unknown error
 ```
 
-This error occurs because the bridge connection is lost when the domain reloads upon switching to Play Mode.  The workaround is to turn off **Reload Domain** in **Edit > Project Settings > Editor > "Enter Play Mode Settings"**.
+Unity may interrupt an in-flight call during a domain reload. With auto-start enabled, the bridge restarts on entering Play Mode and returning to Edit Mode, including when domain reload is disabled. Check `get_editor_state` after reconnecting and verify whether the original operation completed before retrying it.
 
 </details>
 
@@ -553,7 +557,7 @@ Set in your WSL shell before starting the MCP client:
 export UNITY_HOST=$(grep -m1 nameserver /etc/resolv.conf | awk '{print $2}')
 ```
 
-With this, `Server~/src/unity/mcpUnity.ts` will connect to `ws://$UNITY_HOST:8090/McpUnity` instead of `localhost` (it reads `UNITY_HOST`, and may also honor a `Host` in `ProjectSettings/McpUnitySettings.json` if present).
+For a non-loopback host, also configure `MCP_UNITY_AUTH_TOKEN_PATH` as described under Remote MCP Bridge Connections.
 
 ### Solution 3 — Allow remote connections from Unity
 - Unity: Tools → MCP Unity → Server Window → enable “Allow Remote Connections” (Unity binds to `0.0.0.0`).
@@ -565,13 +569,7 @@ With this, `Server~/src/unity/mcpUnity.ts` will connect to `ws://$UNITY_HOST:809
 
 #### Validate connectivity
 
-```bash
-npm i -g wscat
-# After enabling mirrored networking
-wscat -c ws://localhost:8090/McpUnity
-# Or using the Windows host IP
-wscat -c ws://$UNITY_HOST:8090/McpUnity
-```
+Call `get_editor_state` from your MCP client and check the active scene and Unity version. A raw unauthenticated WebSocket connection should be rejected.
 
 ## Running Tests
 

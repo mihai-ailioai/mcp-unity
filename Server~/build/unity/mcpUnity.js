@@ -4,8 +4,8 @@ import { promises as fs } from 'fs';
 import path from 'path';
 import { UnityConnection, ConnectionState } from './unityConnection.js';
 import { CommandQueue } from './commandQueue.js';
-// Top-level constant for the Unity settings JSON path
-const MCP_UNITY_SETTINGS_PATH = path.resolve(process.cwd(), './ProjectSettings/McpUnitySettings.json');
+import { createBridgeTokenProvider } from './bridgeAuthentication.js';
+import { diagnosticMethod, diagnosticRequestId } from './requestDiagnostics.js';
 // Re-export connection types for consumers
 export { ConnectionState } from './unityConnection.js';
 export class McpUnity {
@@ -13,6 +13,8 @@ export class McpUnity {
     port = 8090;
     host = 'localhost';
     requestTimeout = 10000;
+    authTokenProvider;
+    startupError = null;
     connection = null;
     pendingRequests = new Map();
     clientName = '';
@@ -67,6 +69,7 @@ export class McpUnity {
                 host: this.host,
                 port: this.port,
                 requestTimeout: this.requestTimeout,
+                authTokenProvider: this.authTokenProvider,
                 clientName: this.clientName,
                 // Use defaults for reconnection and heartbeat from UnityConnection
             };
@@ -80,19 +83,25 @@ export class McpUnity {
             });
             this.connection.on('error', (error) => {
                 this.logger.error(`Connection error: ${error.message}`);
+                if (error.type === ErrorType.AUTHENTICATION) {
+                    this.startupError = error;
+                    this.commandQueue.clear(error.message);
+                }
                 // Reject pending requests on connection error
                 this.rejectAllPendingRequests(error);
             });
             this.logger.info('Attempting to connect to Unity WebSocket...');
             await this.connection.connect();
+            this.startupError = null;
             this.logger.info('Successfully connected to Unity WebSocket');
-            if (clientName) {
-                this.logger.info(`Client identified to Unity as: ${clientName}`);
-            }
         }
         catch (error) {
-            this.logger.warn(`Could not connect to Unity WebSocket: ${error instanceof Error ? error.message : String(error)}`);
-            this.logger.warn('Will retry connection on next request (with automatic reconnection)');
+            if (error instanceof McpUnityError && error.type === ErrorType.AUTHENTICATION) {
+                this.startupError = error;
+            }
+            this.logger.warn('Could not connect to Unity WebSocket');
+            if (!this.startupError)
+                this.logger.warn('Automatic reconnection will retry when Unity is ready');
         }
         return Promise.resolve();
     }
@@ -107,6 +116,7 @@ export class McpUnity {
         // Check environment variable first, then config file, then default to localhost
         const configHost = process.env.UNITY_HOST || config.Host;
         this.host = configHost || 'localhost';
+        this.authTokenProvider = createBridgeTokenProvider(this.host, process.cwd());
         // Initialize timeout from environment variable (in seconds; it is the same as Cline) or use default (10 seconds)
         const configTimeout = config.RequestTimeoutSeconds;
         this.requestTimeout = configTimeout ? parseInt(configTimeout, 10) * 1000 : 10000;
@@ -122,18 +132,21 @@ export class McpUnity {
             try {
                 listener(change);
             }
-            catch (err) {
-                this.logger.error(`Error in state listener: ${err instanceof Error ? err.message : String(err)}`);
+            catch {
+                this.logger.error('Error in connection state listener');
             }
         }
         // Handle specific state transitions
         if (change.currentState === ConnectionState.Connected &&
             (change.previousState === ConnectionState.Reconnecting ||
                 change.previousState === ConnectionState.Connecting)) {
+            this.startupError = null;
             // Connection restored - replay queued commands
             this.replayQueuedCommands();
         }
-        else if (change.currentState === ConnectionState.Disconnected) {
+        else if (change.currentState === ConnectionState.Disconnected ||
+            change.currentState === ConnectionState.Reconnecting ||
+            change.currentState === ConnectionState.Connecting) {
             // Clear the queue when we're fully disconnected (not reconnecting)
             // This happens when max reconnection attempts are reached
             if (change.reason?.includes('Max reconnection attempts')) {
@@ -177,20 +190,30 @@ export class McpUnity {
     handleMessage(data) {
         try {
             const response = JSON.parse(data);
-            if (response.id && this.pendingRequests.has(response.id)) {
-                const request = this.pendingRequests.get(response.id);
-                clearTimeout(request.timeout);
-                this.pendingRequests.delete(response.id);
-                if (response.error) {
-                    request.reject(new McpUnityError(ErrorType.TOOL_EXECUTION, response.error.message || 'Unknown error', response.error.details));
-                }
-                else {
-                    request.resolve(response.result);
-                }
+            const pendingCount = this.pendingRequests.size;
+            if (!response || typeof response !== 'object' || Array.isArray(response) ||
+                typeof response.id !== 'string' || !response.id) {
+                this.logger.warn(`Ignoring Unity WebSocket message without request id; pending requests: ${pendingCount}`);
+                return;
+            }
+            if (!this.pendingRequests.has(response.id)) {
+                this.logger.warn(`Ignoring Unity response for unknown request id; pending requests: ${pendingCount}`);
+                return;
+            }
+            const request = this.pendingRequests.get(response.id);
+            this.logger.info(`Received Unity response for request ${diagnosticRequestId(response.id)} (${diagnosticMethod(request.method)}); ` +
+                `elapsed: ${Date.now() - request.startedAt}ms; pending requests before match: ${pendingCount}`);
+            clearTimeout(request.timeout);
+            this.pendingRequests.delete(response.id);
+            if (response.error) {
+                request.reject(new McpUnityError(ErrorType.TOOL_EXECUTION, response.error.message || 'Unknown error', response.error.details));
+            }
+            else {
+                request.resolve(response.result);
             }
         }
-        catch (e) {
-            this.logger.error(`Error parsing WebSocket message: ${e instanceof Error ? e.message : String(e)}`);
+        catch {
+            this.logger.error(`Error parsing Unity WebSocket message; pending requests: ${this.pendingRequests.size}`);
         }
     }
     /**
@@ -224,6 +247,8 @@ export class McpUnity {
      * @param options Optional settings for the request
      */
     async sendRequest(request, options = {}) {
+        if (this.startupError)
+            throw this.startupError;
         const { queueIfDisconnected = this.queueingEnabled, timeout } = options;
         const requestId = request.id || uuidv4();
         const message = {
@@ -240,7 +265,7 @@ export class McpUnity {
         }
         // If reconnecting and queuing is enabled, queue the command
         if (queueIfDisconnected && this.connectionState === ConnectionState.Reconnecting) {
-            this.logger.debug(`Queuing command ${requestId} (${request.method}) - reconnecting...`);
+            this.logger.debug(`Queuing command ${diagnosticRequestId(requestId)} (${diagnosticMethod(request.method)}) - reconnecting...`);
             return new Promise((resolve, reject) => {
                 const result = this.commandQueue.enqueue({
                     id: requestId,
@@ -250,14 +275,14 @@ export class McpUnity {
                     timeout
                 });
                 if (result.success) {
-                    this.logger.info(`Command ${requestId} queued at position ${result.position}`);
+                    this.logger.info(`Command ${diagnosticRequestId(requestId)} queued at position ${result.position}`);
                 }
                 // If queuing failed, the command was already rejected by the queue
             });
         }
         // If connecting and queuing is enabled, queue the command
         if (queueIfDisconnected && this.connectionState === ConnectionState.Connecting) {
-            this.logger.debug(`Queuing command ${requestId} (${request.method}) - connecting...`);
+            this.logger.debug(`Queuing command ${diagnosticRequestId(requestId)} (${diagnosticMethod(request.method)}) - connecting...`);
             return new Promise((resolve, reject) => {
                 const result = this.commandQueue.enqueue({
                     id: requestId,
@@ -267,7 +292,7 @@ export class McpUnity {
                     timeout
                 });
                 if (result.success) {
-                    this.logger.info(`Command ${requestId} queued at position ${result.position}`);
+                    this.logger.info(`Command ${diagnosticRequestId(requestId)} queued at position ${result.position}`);
                 }
             });
         }
@@ -279,9 +304,13 @@ export class McpUnity {
             return this.sendRequestInternal(message, timeout);
         }
         catch (error) {
+            if (error instanceof McpUnityError && error.type === ErrorType.AUTHENTICATION) {
+                this.startupError = error;
+                throw error;
+            }
             // Connection failed - if queuing is enabled, queue the command
             if (queueIfDisconnected) {
-                this.logger.debug(`Queuing command ${requestId} (${request.method}) - connection failed, will retry`);
+                this.logger.debug(`Queuing command ${diagnosticRequestId(requestId)} (${diagnosticMethod(request.method)}) - connection failed, will retry`);
                 return new Promise((resolve, reject) => {
                     const result = this.commandQueue.enqueue({
                         id: requestId,
@@ -291,7 +320,7 @@ export class McpUnity {
                         timeout
                     });
                     if (result.success) {
-                        this.logger.info(`Command ${requestId} queued at position ${result.position}, waiting for reconnection`);
+                        this.logger.info(`Command ${diagnosticRequestId(requestId)} queued at position ${result.position}, waiting for reconnection`);
                     }
                 });
             }
@@ -311,27 +340,33 @@ export class McpUnity {
                 return;
             }
             // Create timeout for the request
+            const startedAt = Date.now();
             const timeout = setTimeout(() => {
                 if (this.pendingRequests.has(requestId)) {
-                    this.logger.error(`Request ${requestId} timed out after ${timeoutMs}ms`);
+                    this.logger.error(`Request ${diagnosticRequestId(requestId)} (${diagnosticMethod(request.method)}) timed out after ${timeoutMs}ms; ` +
+                        `elapsed: ${Date.now() - startedAt}ms; connection state: ${this.connectionState}; pending requests: ${this.pendingRequests.size}`);
                     this.pendingRequests.delete(requestId);
                     reject(new McpUnityError(ErrorType.TIMEOUT, 'Request timed out'));
                 }
             }, timeoutMs);
             // Store pending request
+            const pendingBeforeSend = this.pendingRequests.size;
             this.pendingRequests.set(requestId, {
                 resolve,
                 reject,
-                timeout
+                timeout,
+                method: request.method,
+                startedAt
             });
             try {
+                this.logger.info(`Sending Unity request ${diagnosticRequestId(requestId)} (${diagnosticMethod(request.method)}) ` +
+                    `while connection state is ${this.connectionState}; pending requests before send: ${pendingBeforeSend}`);
                 this.connection.send(JSON.stringify(request));
-                this.logger.debug(`Request sent: ${requestId}`);
             }
-            catch (err) {
+            catch {
                 clearTimeout(timeout);
                 this.pendingRequests.delete(requestId);
-                reject(new McpUnityError(ErrorType.CONNECTION, `Send failed: ${err instanceof Error ? err.message : String(err)}`));
+                reject(new McpUnityError(ErrorType.CONNECTION, 'Send failed'));
             }
         });
     }
@@ -402,6 +437,7 @@ export class McpUnity {
      */
     forceReconnect() {
         if (this.connection) {
+            this.startupError = null;
             this.connection.forceReconnect();
         }
         else {
@@ -425,14 +461,14 @@ export class McpUnity {
      * @returns a JSON object with the contents of the McpUnitySettings.json file.
      */
     async readConfigFileAsJson() {
-        const configPath = MCP_UNITY_SETTINGS_PATH;
+        const configPath = path.resolve(process.cwd(), 'ProjectSettings/McpUnitySettings.json');
         try {
             const content = await fs.readFile(configPath, 'utf-8');
             const json = JSON.parse(content);
             return json;
         }
-        catch (err) {
-            this.logger.debug(`McpUnitySettings.json not found or unreadable: ${err instanceof Error ? err.message : String(err)}`);
+        catch {
+            this.logger.debug('McpUnitySettings.json not found or unreadable; using defaults');
             return {};
         }
     }

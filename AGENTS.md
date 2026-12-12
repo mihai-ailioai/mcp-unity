@@ -13,7 +13,7 @@
 ### Key defaults & invariants
 - **Unity WebSocket endpoint**: `ws://localhost:8090/McpUnity` by default.
 - **Config file**: `ProjectSettings/McpUnitySettings.json` (written/read by Unity; read opportunistically by Node).
-- **Execution thread**: Tool/resource execution is dispatched via `EditorCoroutineUtility` and runs on the **Unity main thread**. Keep synchronous work short; use async patterns for long work.
+- **Execution thread**: WebSocket callbacks queue work for `EditorApplication.update` on the **Unity main thread**. Keep Unity API access on that thread and keep synchronous work short.
 
 ### Repo layout (where to change what)
 ```
@@ -61,8 +61,9 @@ The generated `mcp-unity-server.mjs` sets the working directory to the Unity pro
 - **port**: `8090`
 - **timeout**: `10s`
 
-**Remote connection note**:
-- If Unity is on another machine, set `AllowRemoteConnections=true` in Unity and set `UNITY_HOST=<unity_machine_ip_or_hostname>` for the Node process.
+**Bridge authentication (2.1.0+)**:
+- Require authentication even on loopback. The editor creates `Library/McpUnity/bridge-token`; the matching Node client reads it from the project root. Keep secrets and raw request/response payloads out of bridge diagnostics.
+- Remote use additionally requires `AllowRemoteConnections=true`, `UNITY_HOST` and an explicit credential (`MCP_UNITY_AUTH_TOKEN` or `MCP_UNITY_AUTH_TOKEN_PATH`). Use a protected network or tunnel; the WebSocket itself is not encrypted.
 
 ### Adding a new capability
 

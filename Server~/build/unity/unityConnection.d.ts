@@ -34,6 +34,8 @@ export interface UnityConnectionConfig {
     host: string;
     port: number;
     requestTimeout: number;
+    authToken?: string;
+    authTokenProvider?: () => Promise<string>;
     connectTimeout?: number;
     clientName?: string;
     minReconnectDelay?: number;
@@ -63,6 +65,8 @@ export declare class UnityConnection extends EventEmitter {
     private connectionTimeoutTimer;
     private isManualDisconnect;
     private isPlayModeReconnect;
+    private connectPromise;
+    private cancelConnect;
     private heartbeatTimer;
     private heartbeatTimeoutTimer;
     private lastPongTime;

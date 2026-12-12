@@ -70,7 +70,7 @@ const resourceLogger = new Logger('Resources', LogLevel.INFO);
 // Initialize the MCP server
 const server = new McpServer({
     name: "MCP Unity Server",
-    version: "2.0.2"
+    version: "2.1.0"
 }, {
     capabilities: {
         tools: {},

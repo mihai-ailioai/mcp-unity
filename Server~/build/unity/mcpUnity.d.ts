@@ -35,6 +35,8 @@ export declare class McpUnity {
     private port;
     private host;
     private requestTimeout;
+    private authTokenProvider;
+    private startupError;
     private connection;
     private pendingRequests;
     private clientName;

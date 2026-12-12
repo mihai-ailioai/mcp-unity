@@ -1,4 +1,5 @@
 import { McpUnityError, ErrorType } from '../utils/errors.js';
+import { diagnosticMethod, diagnosticRequestId } from './requestDiagnostics.js';
 /**
  * Default configuration values
  */
@@ -38,7 +39,7 @@ export class CommandQueue {
         // Check if queue is full
         if (this.queue.length >= this.config.maxSize) {
             this.droppedCount++;
-            this.logger.warn(`Command queue full (${this.config.maxSize}), dropping command: ${command.request.method}`);
+            this.logger.warn(`Command queue full (${this.config.maxSize}), dropping command: ${diagnosticMethod(command.request.method)}`);
             // Reject the command immediately
             command.reject(new McpUnityError(ErrorType.CONNECTION, `Command queue full (${this.config.maxSize} commands). Try again later.`));
             return {
@@ -53,7 +54,7 @@ export class CommandQueue {
         };
         this.queue.push(queuedCommand);
         const position = this.queue.length;
-        this.logger.debug(`Queued command ${command.id} (${command.request.method}), position: ${position}/${this.config.maxSize}`);
+        this.logger.debug(`Queued command ${diagnosticRequestId(command.id)} (${diagnosticMethod(command.request.method)}), position: ${position}/${this.config.maxSize}`);
         return {
             success: true,
             position
@@ -111,7 +112,7 @@ export class CommandQueue {
         }
         this.queue = [];
         if (count > 0) {
-            this.logger.info(`Cleared ${count} commands from queue: ${reason}`);
+            this.logger.info(`Cleared ${count} commands from queue`);
         }
     }
     /**
@@ -126,7 +127,7 @@ export class CommandQueue {
             const isExpired = (now - command.queuedAt) > timeout;
             if (isExpired) {
                 this.expiredCount++;
-                this.logger.debug(`Command ${command.id} (${command.request.method}) expired after ${timeout}ms`);
+                this.logger.debug(`Command ${diagnosticRequestId(command.id)} (${diagnosticMethod(command.request.method)}) expired after ${timeout}ms`);
                 command.reject(new McpUnityError(ErrorType.TIMEOUT, `Command expired after ${timeout}ms in queue`));
                 return false;
             }

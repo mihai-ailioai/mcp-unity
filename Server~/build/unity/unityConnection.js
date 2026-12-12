@@ -1,6 +1,7 @@
 import WebSocket from 'ws';
 import { EventEmitter } from 'events';
 import { McpUnityError, ErrorType } from '../utils/errors.js';
+import { normalizeUnityHost, validateBridgeToken } from './bridgeAuthentication.js';
 /**
  * Connection states for the Unity WebSocket connection
  */
@@ -52,6 +53,8 @@ export class UnityConnection extends EventEmitter {
     connectionTimeoutTimer = null;
     isManualDisconnect = false;
     isPlayModeReconnect = false; // True when reconnecting due to Unity Play mode
+    connectPromise = null;
+    cancelConnect = null;
     // Heartbeat state
     heartbeatTimer = null;
     heartbeatTimeoutTimer = null;
@@ -108,11 +111,14 @@ export class UnityConnection extends EventEmitter {
             this.logger.debug('Already connected to Unity');
             return;
         }
-        if (this.isConnecting) {
-            this.logger.debug('Connection already in progress');
-            return;
+        if (this.connectPromise) {
+            return this.connectPromise;
         }
         this.isManualDisconnect = false;
+        if (this.reconnectTimer) {
+            clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = null;
+        }
         return this.doConnect();
     }
     /**
@@ -135,9 +141,8 @@ export class UnityConnection extends EventEmitter {
         try {
             this.ws.send(message);
         }
-        catch (err) {
-            const errorMessage = err instanceof Error ? err.message : String(err);
-            throw new McpUnityError(ErrorType.CONNECTION, `Send failed: ${errorMessage}`);
+        catch {
+            throw new McpUnityError(ErrorType.CONNECTION, 'WebSocket send failed');
         }
     }
     /**
@@ -149,90 +154,130 @@ export class UnityConnection extends EventEmitter {
     /**
      * Internal: Perform the actual connection
      */
-    async doConnect() {
+    doConnect() {
+        this.closeWebSocket('Preparing new connection');
+        this.stopHeartbeat();
         const isReconnecting = this.reconnectAttempt > 0;
         this.setState(isReconnecting ? ConnectionState.Reconnecting : ConnectionState.Connecting, isReconnecting ? `Reconnection attempt ${this.reconnectAttempt}` : 'Connecting');
-        return new Promise((resolve, reject) => {
-            const wsUrl = `ws://${this.config.host}:${this.config.port}/McpUnity`;
-            this.logger.debug(`Connecting to ${wsUrl}...`);
-            // Create connection options with headers for client identification
-            const options = {
-                headers: {
-                    'X-Client-Name': this.config.clientName || ''
-                },
-                origin: this.config.clientName || ''
-            };
-            // Clean up existing socket first
-            this.closeWebSocket('Preparing new connection');
-            // Create new WebSocket
-            this.ws = new WebSocket(wsUrl, options);
-            // Connection timeout
-            this.clearConnectionTimeout();
-            this.connectionTimeoutTimer = setTimeout(() => {
-                if (this.ws && this.ws.readyState === WebSocket.CONNECTING) {
-                    this.logger.warn('Connection timeout');
-                    this.closeWebSocket('Connection timeout');
-                    const error = new McpUnityError(ErrorType.CONNECTION, 'Connection timeout');
-                    this.handleConnectionFailure(error);
+        const attempt = new Promise((resolve, reject) => {
+            let active = true;
+            let settled = false;
+            const settle = (error) => {
+                if (settled)
+                    return;
+                settled = true;
+                if (this.cancelConnect === cancel)
+                    this.cancelConnect = null;
+                if (error)
                     reject(error);
-                }
-            }, this.config.connectTimeout);
-            this.ws.onopen = () => {
-                this.clearConnectionTimeout();
-                this.logger.info('WebSocket connected to Unity');
-                // Reset reconnection state on successful connection
-                this.reconnectAttempt = 0;
-                this.isPlayModeReconnect = false; // Clear Play mode flag
-                this.lastPongTime = Date.now();
-                this.setState(ConnectionState.Connected, 'Connection established');
-                this.startHeartbeat();
-                resolve();
+                else
+                    resolve();
             };
-            this.ws.onerror = (err) => {
-                this.clearConnectionTimeout();
-                const errorMessage = err.message || 'Unknown error';
-                this.logger.error(`WebSocket error: ${errorMessage}`);
-                const error = new McpUnityError(ErrorType.CONNECTION, `Connection failed: ${errorMessage}`);
-                this.emit('error', error);
-                // Don't reject here - let onclose handle cleanup and reconnection
+            const cancel = (error) => {
+                active = false;
+                settle(error);
             };
-            this.ws.onmessage = (event) => {
-                this.emit('message', event.data.toString());
-            };
-            this.ws.onclose = (event) => {
-                this.clearConnectionTimeout();
+            this.cancelConnect = cancel;
+            const fail = (error) => {
+                if (!active)
+                    return;
+                active = false;
+                settle(error);
+                this.closeWebSocket('Connection failed');
                 this.stopHeartbeat();
-                const reason = event.reason || `Code: ${event.code}`;
-                this.logger.debug(`WebSocket closed: ${reason}`);
-                // Check if Unity is entering Play mode (custom close code 4001)
-                if (event.code === UnityCloseCode.PLAY_MODE) {
-                    this.logger.info('Unity entering Play mode - using fast polling for reconnection');
-                    this.isPlayModeReconnect = true;
-                }
-                // Clear WebSocket reference
-                this.ws = null;
-                // Handle reconnection if not manual disconnect
-                if (!this.isManualDisconnect) {
-                    this.handleConnectionFailure(new McpUnityError(ErrorType.CONNECTION, reason));
-                }
-                else {
-                    this.setState(ConnectionState.Disconnected, reason);
-                }
-                // Reject if we were in initial connection
-                if (this.state === ConnectionState.Connecting) {
-                    reject(new McpUnityError(ErrorType.CONNECTION, reason));
-                }
+                this.handleConnectionFailure(error);
             };
-            // Handle WebSocket ping/pong for heartbeat
-            this.ws.on('pong', () => {
-                this.handlePong();
-            });
+            void (async () => {
+                try {
+                    const host = normalizeUnityHost(this.config.host);
+                    const token = this.config.authTokenProvider
+                        ? await this.config.authTokenProvider()
+                        : this.config.authToken;
+                    if (!active)
+                        return;
+                    validateBridgeToken(token);
+                    const address = host.includes(':') ? `[${host}]` : host;
+                    const wsUrl = `ws://${address}:${this.config.port}/McpUnity`;
+                    const socket = new WebSocket(wsUrl, {
+                        // Bundled websocket-sharp can negotiate deflate but fail to deliver compressed replies.
+                        perMessageDeflate: false,
+                        headers: {
+                            'X-Client-Name': this.config.clientName || '',
+                            'Authorization': `Basic ${Buffer.from(`mcp-unity:${token}`, 'utf8').toString('base64')}`
+                        }
+                    });
+                    this.ws = socket;
+                    this.connectionTimeoutTimer = setTimeout(() => {
+                        fail(new McpUnityError(ErrorType.CONNECTION, 'Connection timeout'));
+                    }, this.config.connectTimeout);
+                    socket.onopen = () => {
+                        if (!active || this.ws !== socket)
+                            return;
+                        this.clearConnectionTimeout();
+                        this.logger.info('WebSocket connected to Unity');
+                        this.reconnectAttempt = 0;
+                        this.isPlayModeReconnect = false;
+                        this.lastPongTime = Date.now();
+                        settle();
+                        this.setState(ConnectionState.Connected, 'Connection established');
+                        this.startHeartbeat();
+                    };
+                    socket.onerror = () => {
+                        fail(new McpUnityError(ErrorType.CONNECTION, 'Unity WebSocket connection failed'));
+                    };
+                    socket.onmessage = event => {
+                        if (active && this.ws === socket)
+                            this.emit('message', event.data.toString());
+                    };
+                    socket.onclose = event => {
+                        if (!active || this.ws !== socket)
+                            return;
+                        if (event.code === UnityCloseCode.PLAY_MODE) {
+                            this.logger.info('Unity entering Play mode - using fast polling for reconnection');
+                            this.isPlayModeReconnect = true;
+                        }
+                        // Close reason is remote-controlled and may contain payloads/secrets.
+                        fail(new McpUnityError(ErrorType.CONNECTION, `Unity WebSocket closed (code ${event.code})`));
+                    };
+                    socket.on('pong', () => {
+                        if (active && this.ws === socket)
+                            this.handlePong();
+                    });
+                    socket.on('unexpected-response', (_request, response) => {
+                        const status = response.statusCode;
+                        response.destroy();
+                        const authenticationFailure = status === 401 || status === 403;
+                        fail(new McpUnityError(authenticationFailure ? ErrorType.AUTHENTICATION : ErrorType.CONNECTION, authenticationFailure
+                            ? `Unity rejected MCP authentication (HTTP ${status}). Check the configured bridge token.`
+                            : `Unity WebSocket handshake rejected (HTTP ${status ?? 'unknown'})`));
+                    });
+                }
+                catch (error) {
+                    fail(error instanceof McpUnityError
+                        ? error
+                        : new McpUnityError(ErrorType.CONNECTION, 'Could not establish the Unity WebSocket connection'));
+                }
+            })();
         });
+        this.connectPromise = attempt;
+        const cleanup = () => {
+            if (this.connectPromise === attempt)
+                this.connectPromise = null;
+        };
+        void attempt.then(cleanup, cleanup);
+        return attempt;
     }
     /**
      * Handle connection failure and schedule reconnection
      */
     handleConnectionFailure(error) {
+        if (this.listenerCount('error') > 0)
+            this.emit('error', error);
+        if (error.type === ErrorType.AUTHENTICATION) {
+            this.stopReconnectTimer();
+            this.setState(ConnectionState.Disconnected, error.message);
+            return;
+        }
         if (this.isManualDisconnect) {
             this.setState(ConnectionState.Disconnected, 'Manual disconnect');
             return;
@@ -243,7 +288,9 @@ export class UnityConnection extends EventEmitter {
             this.reconnectAttempt >= this.config.maxReconnectAttempts) {
             this.logger.error(`Max reconnection attempts (${this.config.maxReconnectAttempts}) reached`);
             this.setState(ConnectionState.Disconnected, 'Max reconnection attempts reached');
-            this.emit('error', new McpUnityError(ErrorType.CONNECTION, 'Max reconnection attempts reached'));
+            if (this.listenerCount('error') > 0) {
+                this.emit('error', new McpUnityError(ErrorType.CONNECTION, 'Max reconnection attempts reached'));
+            }
             return;
         }
         // Use fixed polling interval for Play mode, exponential backoff otherwise
@@ -256,8 +303,8 @@ export class UnityConnection extends EventEmitter {
         this.setState(ConnectionState.Reconnecting, `Waiting ${delay}ms before attempt ${this.reconnectAttempt}${modeInfo}`);
         this.reconnectTimer = setTimeout(() => {
             this.reconnectTimer = null;
-            this.doConnect().catch((err) => {
-                this.logger.warn(`Reconnection attempt ${this.reconnectAttempt} failed: ${err.message}`);
+            this.doConnect().catch(() => {
+                this.logger.warn(`Reconnection attempt ${this.reconnectAttempt} failed`);
             });
         }, delay);
     }
@@ -337,9 +384,10 @@ export class UnityConnection extends EventEmitter {
                 }
             }, this.config.heartbeatTimeout);
         }
-        catch (err) {
-            this.logger.error(`Failed to send heartbeat: ${err instanceof Error ? err.message : String(err)}`);
+        catch {
+            this.logger.error('Failed to send heartbeat');
             this.awaitingPong = false;
+            this.handleStaleConnection();
         }
     }
     /**
@@ -376,10 +424,11 @@ export class UnityConnection extends EventEmitter {
      * See: https://github.com/CoderGamester/mcp-unity/issues/110
      */
     closeWebSocket(reason) {
+        this.clearConnectionTimeout();
+        this.cancelConnect?.(new McpUnityError(ErrorType.CONNECTION, 'Connection attempt cancelled'));
         if (!this.ws)
             return;
-        this.logger.debug(`Closing WebSocket: ${reason || 'No reason'}`);
-        this.clearConnectionTimeout();
+        this.logger.debug('Closing Unity WebSocket');
         // Capture reference and null the field first to prevent any
         // event handler from seeing a stale socket during teardown
         const socket = this.ws;
@@ -387,7 +436,9 @@ export class UnityConnection extends EventEmitter {
         // Remove all event handlers before terminating
         socket.onopen = null;
         socket.onmessage = null;
-        socket.onerror = null;
+        // terminate() while CONNECTING emits an asynchronous error in ws@8.
+        // Keep an error sink after detaching lifecycle handlers.
+        socket.onerror = () => { };
         socket.onclose = null;
         socket.removeAllListeners('pong');
         try {
@@ -395,8 +446,8 @@ export class UnityConnection extends EventEmitter {
             // This ensures the underlying socket FD is released right away.
             socket.terminate();
         }
-        catch (err) {
-            this.logger.error(`Error closing WebSocket: ${err instanceof Error ? err.message : String(err)}`);
+        catch {
+            this.logger.error('Error closing Unity WebSocket');
         }
     }
     clearConnectionTimeout() {
@@ -419,7 +470,7 @@ export class UnityConnection extends EventEmitter {
             reason,
             attemptNumber: this.reconnectAttempt > 0 ? this.reconnectAttempt : undefined
         };
-        this.logger.debug(`Connection state: ${previousState} -> ${newState} (${reason || 'no reason'})`);
+        this.logger.debug(`Connection state: ${previousState} -> ${newState}`);
         this.emit('stateChange', change);
     }
     /**
@@ -429,10 +480,11 @@ export class UnityConnection extends EventEmitter {
         this.logger.info('Forcing reconnection...');
         this.isManualDisconnect = false;
         this.stopReconnectTimer();
+        this.stopHeartbeat();
         this.closeWebSocket('Force reconnect');
         this.reconnectAttempt = 0; // Reset attempts for fresh reconnect
-        this.doConnect().catch((err) => {
-            this.logger.warn(`Force reconnect failed: ${err.message}`);
+        this.doConnect().catch(() => {
+            this.logger.warn('Force reconnect failed');
         });
     }
     /**

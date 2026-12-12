@@ -8,6 +8,7 @@ using McpUnity.Tools;
 using McpUnity.Resources;
 using McpUnity.Services;
 using McpUnity.Utils;
+using WebSocketSharp.Net;
 using WebSocketSharp.Server;
 using System.IO;
 using System.Net.Sockets;
@@ -45,6 +46,19 @@ namespace McpUnity.Unity
         private TestRunnerService _testRunnerService;
         private ConsoleLogsService _consoleLogsService;
         private bool _isInstallingServer;
+        private const int DelayedStartMaxAttempts = 10;
+        private static readonly double[] DelayedStartRetryDelaySeconds = { 0.25d, 0.5d, 1d, 2d, 3d, 5d };
+        private bool _delayedStartScheduled;
+        private bool _delayedStartRequiresAutoStart;
+        private int _delayedStartAttempt;
+        private double _delayedStartEarliestTime;
+        private int _connectionGeneration;
+        private int _activeConnectionGeneration;
+        private CancellationTokenSource _livenessProbeCancellation;
+
+        private enum StartServerResult { Started, AlreadyListening, Skipped, AddressAlreadyInUse, Failed }
+
+        public bool HasScheduledStart => _delayedStartScheduled;
 
         public string StartupIssue { get; private set; }
         public bool IsInstallingServer => _isInstallingServer;
@@ -132,7 +146,7 @@ namespace McpUnity.Unity
             // Initial start if auto-start is enabled and not recovering from a reload where it was off
             if (McpUnitySettings.Instance.AutoStartServer)
             {
-                 StartServer();
+                ScheduleStartServer(true);
             }
         }
 
@@ -175,7 +189,7 @@ namespace McpUnity.Unity
 
             Task.Run(() => InstallServerInternal(serverPath)).ContinueWith(task =>
             {
-                EditorApplication.delayCall += () =>
+                McpMainThreadDispatcher.Enqueue(() =>
                 {
                     _isInstallingServer = false;
 
@@ -194,7 +208,7 @@ namespace McpUnity.Unity
                     }
 
                     RefreshStartupIssue();
-                };
+                });
             });
         }
 
@@ -274,36 +288,193 @@ namespace McpUnity.Unity
         /// </summary>
         public void StartServer()
         {
+            CancelScheduledStart();
+            ScheduleStartServer(false);
+        }
+
+        public void RestartServer()
+        {
+            StopServer();
+            ScheduleStartServer(false);
+        }
+
+        internal bool ShouldTrackClient(int connectionGeneration)
+        {
+            return connectionGeneration == Volatile.Read(ref _activeConnectionGeneration) && IsListening;
+        }
+
+        private StartServerResult StartServerInternal(bool finalAttempt)
+        {
             // Skip starting server if this is a Multiplayer Play Mode clone instance
             // Only the main editor should run the WebSocket server to avoid port conflicts
             if (McpUtils.IsMultiplayerPlayModeClone())
             {
                 McpLogger.LogInfo("Server startup skipped: Running as Multiplayer Play Mode clone instance. Only the main editor runs the MCP server.");
-                return;
+                return StartServerResult.Skipped;
             }
 
             if (IsListening)
             {
                 McpLogger.LogInfo($"Server start requested, but already listening on port {McpUnitySettings.Instance.Port}.");
-                return;
+                return StartServerResult.AlreadyListening;
             }
 
+            if (_webSocketServer != null)
+                StopServer();
+            WebSocketServer candidate = null;
             try
             {
+                string token = McpUnityAuthentication.GetOrCreateToken();
+                int generation = Interlocked.Increment(ref _connectionGeneration);
                 var host = McpUnitySettings.Instance.AllowRemoteConnections ? "0.0.0.0" : "localhost";
-                _webSocketServer = new WebSocketServer($"ws://{host}:{McpUnitySettings.Instance.Port}");
-                _webSocketServer.AddWebSocketService("/McpUnity", () => new McpUnitySocketHandler(this));
-                _webSocketServer.Start();
+                candidate = new WebSocketServer($"ws://{host}:{McpUnitySettings.Instance.Port}");
+                ConfigureWebSocketSecurity(candidate, token);
+                // websocket-sharp diagnostics can include handshake headers/credentials.
+                candidate.Log.Output = (data, path) => { };
+                candidate.AddWebSocketService("/McpUnity", () => new McpUnitySocketHandler(this, generation));
+                candidate.Start();
+                _webSocketServer = candidate;
+                Volatile.Write(ref _activeConnectionGeneration, generation);
                 McpLogger.LogInfo($"WebSocket server started successfully on {host}:{McpUnitySettings.Instance.Port}.");
+                _livenessProbeCancellation?.Cancel();
+                _livenessProbeCancellation = new CancellationTokenSource();
+                VerifyServerIsActuallyServing(host, McpUnitySettings.Instance.Port, generation, _livenessProbeCancellation.Token);
+                return StartServerResult.Started;
             }
             catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressAlreadyInUse)
             {
-                McpLogger.LogError($"Failed to start WebSocket server: Port {McpUnitySettings.Instance.Port} is already in use. {ex.Message}");
+                CleanupFailedStart(candidate);
+                string message = $"MCP bridge port {McpUnitySettings.Instance.Port} is already in use.";
+                if (finalAttempt) McpLogger.LogError(message);
+                else McpLogger.LogWarning(message + " Retrying after socket cleanup.");
+                return StartServerResult.AddressAlreadyInUse;
             }
             catch (Exception ex)
             {
-                McpLogger.LogError($"Failed to start WebSocket server: {ex.Message}\n{ex.StackTrace}");
+                CleanupFailedStart(candidate);
+                McpLogger.LogError($"Failed to start authenticated MCP bridge ({ex.GetType().Name}). Check token file access/format and port availability.");
+                return StartServerResult.Failed;
             }
+        }
+
+        private static void ConfigureWebSocketSecurity(WebSocketServer server, string token)
+        {
+            if (server == null) throw new ArgumentNullException(nameof(server));
+            if (!McpUnityAuthentication.IsValidToken(token))
+                throw new InvalidDataException("Cannot start the MCP bridge with an invalid token.");
+            server.AuthenticationSchemes = AuthenticationSchemes.Basic;
+            server.Realm = McpUnityAuthentication.Realm;
+            server.UserCredentialsFinder = identity =>
+                identity != null && string.Equals(identity.Name, McpUnityAuthentication.Username, StringComparison.Ordinal)
+                    ? new NetworkCredential(McpUnityAuthentication.Username, token)
+                    : null;
+        }
+
+        private static double GetDelayedStartDelaySeconds(int attempt)
+        {
+            return DelayedStartRetryDelaySeconds[Math.Min(Math.Max(attempt, 1) - 1, DelayedStartRetryDelaySeconds.Length - 1)];
+        }
+
+        private void ScheduleStartServer(bool requireAutoStart, int attempt = 1)
+        {
+            if (_delayedStartScheduled)
+            {
+                _delayedStartRequiresAutoStart &= requireAutoStart;
+                return;
+            }
+            _delayedStartScheduled = true;
+            _delayedStartRequiresAutoStart = requireAutoStart;
+            _delayedStartAttempt = Math.Min(Math.Max(attempt, 1), DelayedStartMaxAttempts);
+            _delayedStartEarliestTime = EditorApplication.timeSinceStartup + GetDelayedStartDelaySeconds(_delayedStartAttempt);
+            EditorApplication.update += RunScheduledStart;
+        }
+
+        private void CancelScheduledStart()
+        {
+            EditorApplication.update -= RunScheduledStart;
+            _delayedStartScheduled = false;
+            _delayedStartRequiresAutoStart = false;
+            _delayedStartAttempt = 0;
+        }
+
+        private void RunScheduledStart()
+        {
+            if (!_delayedStartScheduled || EditorApplication.timeSinceStartup < _delayedStartEarliestTime) return;
+            bool requireAutoStart = _delayedStartRequiresAutoStart;
+            int attempt = _delayedStartAttempt;
+            CancelScheduledStart();
+            if (Application.isBatchMode || _instance != this || (requireAutoStart && !McpUnitySettings.Instance.AutoStartServer))
+                return;
+            bool finalAttempt = attempt >= DelayedStartMaxAttempts;
+            if (StartServerInternal(finalAttempt) == StartServerResult.AddressAlreadyInUse && !finalAttempt)
+                ScheduleStartServer(requireAutoStart, attempt + 1);
+        }
+
+        private void CleanupFailedStart(WebSocketServer candidate)
+        {
+            Volatile.Write(ref _activeConnectionGeneration, 0);
+            try { candidate?.Stop(); }
+            catch (Exception ex) { McpLogger.LogWarning($"MCP failed-start cleanup: {ex.GetType().Name}."); }
+            finally
+            {
+                _webSocketServer = null;
+                Clients.Clear();
+            }
+        }
+
+        // A bind is not proof of a serviced socket. Probe a non-service path without credentials,
+        // off the main thread. Only an accepted connection held open in silence is diagnosed.
+        private void VerifyServerIsActuallyServing(string host, int port, int generation, CancellationToken cancellation)
+        {
+            var probe = new Thread(() =>
+            {
+                bool IsCurrent() => !cancellation.IsCancellationRequested
+                    && Volatile.Read(ref _activeConnectionGeneration) == generation;
+                try
+                {
+                    if (cancellation.WaitHandle.WaitOne(250)) return;
+                    string probeHost = host == "0.0.0.0" ? "localhost" : host;
+                    foreach (var address in System.Net.Dns.GetHostAddresses(probeHost))
+                    {
+                        if (!IsCurrent()) return;
+                        using (var client = new TcpClient(address.AddressFamily))
+                        {
+                            try
+                            {
+                                if (!client.ConnectAsync(address, port).Wait(2000, cancellation)) continue;
+                            }
+                            catch (OperationCanceledException) { return; }
+                            catch { continue; }
+                            var stream = client.GetStream();
+                            stream.ReadTimeout = 2000;
+                            stream.WriteTimeout = 2000;
+                            byte[] request = System.Text.Encoding.ASCII.GetBytes(
+                                "GET /__mcp_liveness__ HTTP/1.1\r\n" +
+                                $"Host: {probeHost}:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+                                "Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+                            stream.Write(request, 0, request.Length);
+                            try { stream.Read(new byte[64], 0, 64); }
+                            catch (IOException ex)
+                            {
+                                if ((ex.InnerException as SocketException)?.SocketErrorCode == SocketError.TimedOut && IsCurrent())
+                                    McpMainThreadDispatcher.Enqueue(() =>
+                                    {
+                                        if (IsCurrent())
+                                            McpLogger.LogError($"MCP bridge port {port} accepted TCP but did not answer within 2s. Clients may be unable to connect.");
+                                    });
+                            }
+                            return;
+                        }
+                    }
+                }
+                catch (Exception)
+                {
+                    // Shutdown, DNS and connection errors are ambiguous, not proof of a dead listener.
+                }
+            });
+            probe.IsBackground = true;
+            probe.Name = "McpUnity Liveness Probe";
+            probe.Start();
         }
         
         /// <summary>
@@ -313,18 +484,20 @@ namespace McpUnity.Unity
         /// <param name="closeReason">Optional reason message for the close</param>
         public void StopServer(ushort? closeCode = null, string closeReason = null)
         {
-            if (!IsListening)
+            CancelScheduledStart();
+            Volatile.Write(ref _activeConnectionGeneration, 0);
+            // Do not dispose here: the probe can still be waiting on this token.
+            _livenessProbeCancellation?.Cancel();
+            if (_webSocketServer == null)
             {
+                Clients.Clear();
                 return;
             }
 
             try
             {
-                // If a custom close code is provided, close all client connections with that code first
-                if (closeCode.HasValue && _webSocketServer != null)
-                {
-                    CloseAllClients(closeCode.Value, closeReason ?? "Server stopping");
-                }
+                // Close sessions explicitly before tearing down the listener.
+                CloseAllClients(closeCode ?? 1000, closeReason ?? "Server stopping");
 
                 _webSocketServer?.Stop();
 
@@ -332,7 +505,7 @@ namespace McpUnity.Unity
             }
             catch (Exception ex)
             {
-                McpLogger.LogError($"Error during WebSocketServer.Stop(): {ex.Message}\n{ex.StackTrace}");
+                McpLogger.LogError($"Error during WebSocketServer.Stop() ({ex.GetType().Name}).");
             }
             finally
             {
@@ -370,7 +543,7 @@ namespace McpUnity.Unity
             }
             catch (Exception ex)
             {
-                McpLogger.LogError($"Error closing client connections: {ex.Message}");
+                McpLogger.LogError($"Error closing client connections ({ex.GetType().Name}).");
             }
         }
         
@@ -693,10 +866,7 @@ namespace McpUnity.Unity
         {
             if (Application.isBatchMode || _instance == null) return;
             
-            if (_instance.IsListening)
-            {
-                _instance.StopServer();
-            }
+            _instance.StopServer();
         }
 
         /// <summary>
@@ -710,7 +880,7 @@ namespace McpUnity.Unity
             
             if (McpUnitySettings.Instance.AutoStartServer && !_instance.IsListening)
             {
-                _instance.StartServer();
+                _instance.ScheduleStartServer(true);
             }
         }
 
@@ -727,20 +897,21 @@ namespace McpUnity.Unity
             {
                 case PlayModeStateChange.ExitingEditMode:
                     // About to enter Play Mode - use custom close code so clients use fast polling
-                    if (_instance.IsListening)
-                    {
-                        _instance.StopServer(UnityCloseCode.PlayMode, "Unity entering Play mode");
-                    }
+                    _instance.StopServer(UnityCloseCode.PlayMode, "Unity entering Play mode");
                     break;
                 case PlayModeStateChange.EnteredPlayMode:
+                    // Required when domain reload is disabled; reload hooks alone never run.
+                    if (!_instance.IsListening && McpUnitySettings.Instance.AutoStartServer)
+                        _instance.ScheduleStartServer(true);
+                    break;
                 case PlayModeStateChange.ExitingPlayMode:
-                    // Server is disabled during play mode as domain reload will be triggered again when stopped.
+                    _instance.StopServer(UnityCloseCode.PlayMode, "Unity exiting Play mode");
                     break;
                 case PlayModeStateChange.EnteredEditMode:
                     // Returned to Edit Mode
                     if (!_instance.IsListening && McpUnitySettings.Instance.AutoStartServer)
                     {
-                        _instance.StartServer();
+                        _instance.ScheduleStartServer(true);
                     }
                     break;
             }
